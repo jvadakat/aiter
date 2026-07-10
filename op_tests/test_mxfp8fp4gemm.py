@@ -32,6 +32,7 @@ from aiter.ops.shuffle import (
 )
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 from aiter.utility import fp4_utils
+from aiter.utility import generic_init as ginit
 from aiter.jit.utils.chip_info import get_gfx_runtime as get_gfx
 
 torch.set_default_device("cuda")
@@ -41,23 +42,6 @@ pd.set_option("display.width", 1000)
 
 MX_SCALE_BLOCK = 32
 SUPPORTED_GFX = ["gfx1250"]  # ASM kernels are gfx1250-only (kernarg preload)
-
-
-def _rand_mxfp8(rows: int, k: int) -> torch.Tensor:
-    # Random mxfp8 (e4m3) activations/weights, exactly representable after cast.
-    return (torch.randn((rows, k), dtype=torch.float32) * 2.0).to(torch.float8_e4m3fn)
-
-
-def _rand_fp4_packed(rows: int, k: int) -> torch.Tensor:
-    # Packed mxfp4: each uint8 carries two e2m1 nibbles -> shape (rows, k/2).
-    assert k % 2 == 0
-    return torch.randint(0, 256, (rows, k // 2), dtype=torch.uint8)
-
-
-def _rand_e8m0_scale(rows: int, k: int) -> torch.Tensor:
-    # e8m0 = unsigned 8-bit exponent, bias 127 (0x7F == 1.0). Keep the dynamic
-    # range modest (exponent in [-2, 2]) to match the POC's validated init.
-    return torch.randint(125, 130, (rows, k // MX_SCALE_BLOCK), dtype=torch.uint8)
 
 
 def _ref(intype, A, B, sA, sB, M, N):
@@ -72,35 +56,25 @@ def _ref(intype, A, B, sA, sB, M, N):
     return (A_f32 * sA_f) @ (B_f32 * sB_f).T
 
 
-def _const_mxfp8(rows: int, k: int, val: float) -> torch.Tensor:
-    # Constant mxfp8 (e4m3): a single representable value, deterministic for perf.
-    return torch.full((rows, k), val, dtype=torch.float32).to(torch.float8_e4m3fn)
-
-
 def _prep(intype: str, M: int, N: int, K: int, apre: int, init: str):
     """Build raw + shuffled device tensors and the f32 golden reference.
 
-    init="random"   : randn-derived mxfp8/mxfp4 + random e8m0 scales (varied).
-                      Mirrors the POC sin_cos_init=1 (varied, non-zero) pattern.
-    init="constant" : mirrors the POC sin_cos_init=10 -- every A/B element = 0.5
-                      (exact in e4m3 and e2m1) with a neutral e8m0 scale 0x7F
+    Operands come from the shared generic-init module (aiter.utility.generic_init):
+
+    init="random"   : mblas norm_dist -- Gaussian N(0,1) drawn in high
+                      precision, then quantized to MX (e4m3/e2m1 data +
+                      data-derived e8m0 per-32 scale). Canonical AAI/MAF
+                      realistic pattern; replaces the old raw-byte random init.
+    init="constant" : every A/B element = 0.5 (exact in e4m3; e2m1 nibble 0x1
+                      for the a8w4 fp4 B) with a neutral e8m0 scale 0x7F
                       (exp 0 -> 2^0 = 1.0). Deterministic/stable for perf.
     """
-    if init == "constant":
-        A = _const_mxfp8(M, K, 0.5)
-        if intype == "a8w4":
-            B = torch.full((N, K // 2), 0x11, dtype=torch.uint8)  # e2m1 nibble 0.5
-        else:
-            B = _const_mxfp8(N, K, 0.5)
-        sA = torch.full((M, K // MX_SCALE_BLOCK), 0x7F, dtype=torch.uint8)
-        sB = torch.full((N, K // MX_SCALE_BLOCK), 0x7F, dtype=torch.uint8)
+    A, sA = ginit.mxfp8_operand(M, K, init, const_val=0.5, block=MX_SCALE_BLOCK)
+    if intype == "a8w4":
+        # fp4 B: e2m1 nibble 0x1 == 0.5 for constant; norm_dist -> mxfp4 quant.
+        B, sB = ginit.mxfp4_operand(N, K, init, const_nibble=0x1, block=MX_SCALE_BLOCK)
     else:
-        A = _rand_mxfp8(M, K)
-        if intype == "a8w4":
-            B = _rand_fp4_packed(N, K)
-        else:
-            B = _rand_mxfp8(N, K)
-        sA, sB = _rand_e8m0_scale(M, K), _rand_e8m0_scale(N, K)
+        B, sB = ginit.mxfp8_operand(N, K, init, const_val=0.5, block=MX_SCALE_BLOCK)
 
     ref = _ref(intype, A, B, sA, sB, M, N).to(dtypes.bf16)
 
@@ -200,8 +174,8 @@ def main():
         choices=["constant", "random"],
         default=["constant", "random"],
         help="input-data init mode(s)"
-        "  constant = A=1.0, B=2.0/0x33, neutral e8m0 scales (deterministic)"
-        "  random   = randn-derived mxfp8/mxfp4 + random e8m0 scales",
+        "  constant = A=B=0.5, neutral e8m0 scales (deterministic)"
+        "  random   = mblas norm_dist: Gaussian N(0,1) -> real mx quant",
     )
     # Default (M,N,K) = union of the POC perf matrices (run.sh + run_compute.sh).
     # The .cu heuristic picks the registered tile that fits each shape.

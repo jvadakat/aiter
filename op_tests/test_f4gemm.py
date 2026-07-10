@@ -25,6 +25,7 @@ from aiter import dtypes
 from aiter.ops.shuffle import shuffle_weight_f4, shuffle_scale_f4
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 from aiter.utility import fp4_utils
+from aiter.utility import generic_init as ginit
 from aiter.jit.utils.chip_info import get_gfx_runtime as get_gfx
 
 torch.set_default_device("cuda")
@@ -60,23 +61,11 @@ def run_torch_nvfp4(xq, wq, xs, ws, gA, gB, dtype):
 
 
 def _prep_mxfp4(M, N, K, apre, dtype, init):
-    if init == "random":
-        # Reuse the per_1x32 e8m0 quant (same block-32 scales the mxfp4
-        # kernel expects); only the shuffle differs from the gfx950 path.
-        quant = aiter.get_triton_quant(aiter.QuantType.per_1x32)
-        x = torch.randn((M, K), dtype=dtype)
-        w = torch.randn((N, K), dtype=dtype)
-        xq, xs = quant(x, shuffle=False)  # packed fp4 [*, K/2] + e8m0 [*, K/32]
-        wq, ws = quant(w, shuffle=False)
-        xq, wq = xq.view(torch.uint8), wq.view(torch.uint8)
-        xs, ws = xs.view(torch.uint8), ws.view(torch.uint8)
-    else:
-        # Constant init, mirroring f4gemm.cpp data_init=0: A=0x22, B=0x33, and a
-        # neutral e8m0 scale 0x7F (exp 0 -> 2^0 = 1.0). Stable/deterministic for perf.
-        xq = torch.full((M, K // 2), 0x22, dtype=torch.uint8)
-        wq = torch.full((N, K // 2), 0x33, dtype=torch.uint8)
-        xs = torch.full((M, K // MXFP4_SCALE_BLOCK), 0x7F, dtype=torch.uint8)
-        ws = torch.full((N, K // MXFP4_SCALE_BLOCK), 0x7F, dtype=torch.uint8)
+    # A/B built by the shared generic-init module: "random" == mblas norm_dist
+    # (Gaussian N(0,1) -> data-derived per_1x32 e8m0 quant); "constant" == the
+    # neutral 0x22/0x33 packed bytes + unit e8m0 scale. See aiter.utility.generic_init.
+    xq, xs = ginit.mxfp4_operand(M, K, init, const_nibble=0x2, block=MXFP4_SCALE_BLOCK)
+    wq, ws = ginit.mxfp4_operand(N, K, init, const_nibble=0x3, block=MXFP4_SCALE_BLOCK)
     ref = run_torch_mxfp4(xq, wq, xs, ws, dtype)
     inp = dict(
         A=shuffle_weight_f4(xq) if apre else xq,
@@ -90,21 +79,11 @@ def _prep_mxfp4(M, N, K, apre, dtype, init):
 
 
 def _prep_nvfp4(M, N, K, apre, dtype, init):
-    if init == "random":
-        # No per_1x16 e4m3 quant helper yet: random fp4 + e4m3 scales + globals.
-        xq = torch.randint(0, 256, (M, K // 2), dtype=torch.uint8)
-        wq = torch.randint(0, 256, (N, K // 2), dtype=torch.uint8)
-        xs = torch.randint(0x20, 0x50, (M, K // NVFP4_SCALE_BLOCK), dtype=torch.uint8)
-        ws = torch.randint(0x20, 0x50, (N, K // NVFP4_SCALE_BLOCK), dtype=torch.uint8)
-        gA = gB = 0.5
-    else:
-        # Constant init, mirroring f4gemm.cpp data_init=0: A=0x22, B=0x33, neutral
-        # e4m3 scale 0x38 (exp 7 = bias -> 1.0) and unit global scales.
-        xq = torch.full((M, K // 2), 0x22, dtype=torch.uint8)
-        wq = torch.full((N, K // 2), 0x33, dtype=torch.uint8)
-        xs = torch.full((M, K // NVFP4_SCALE_BLOCK), 0x38, dtype=torch.uint8)
-        ws = torch.full((N, K // NVFP4_SCALE_BLOCK), 0x38, dtype=torch.uint8)
-        gA = gB = 1.0
+    # "random" == mblas norm_dist -> two-level NVFP4 quant (per-16 e4m3 block
+    # scales + per-tensor fp32 global); "constant" == neutral 0x22/0x33 bytes,
+    # unit e4m3 block scale (0x38) and unit global. See aiter.utility.generic_init.
+    xq, xs, gA = ginit.nvfp4_operand(M, K, init, const_nibble=0x2, block=NVFP4_SCALE_BLOCK)
+    wq, ws, gB = ginit.nvfp4_operand(N, K, init, const_nibble=0x3, block=NVFP4_SCALE_BLOCK)
     ref = run_torch_nvfp4(xq, wq, xs, ws, gA, gB, dtype)
     inp = dict(
         A=shuffle_weight_f4(xq) if apre else xq,
@@ -225,8 +204,8 @@ def main():
         choices=["constant", "random"],
         default=["constant", "random"],
         help="input-data init mode(s)"
-        "  constant = A=0x22,B=0x33,neutral scales"
-        "  random   = varied fp4 matrices + random scales",
+        "  constant = A=0x22,B=0x33,neutral scales (deterministic)"
+        "  random   = mblas norm_dist: Gaussian N(0,1) -> real fp4 quant",
     )
     parser.add_argument(
         "-d",
